@@ -85,7 +85,14 @@ main { padding: 32px 0 45px; }
 #qr { display: block; width: 172px; max-width: 100%; background: white; margin: 12px 0; }
 #copy { width: 172px; max-width: 100%; }
 body.guest .grid { display: block; max-width: 570px; margin: auto; }
-body.guest #drop { margin-top: 18px; }
+#nearby { margin: 12px 0 20px; }
+#nearby .row { padding: 8px 0; }
+#nearby .row:first-child { margin-top: 6px; }
+#nearby .empty { padding: 8px 0; }
+#nearby button { min-width: 80px; }
+#subtitle { overflow-wrap: anywhere; }
+#destination { text-overflow: ellipsis; }
+#sender .muted { margin-top: 4px; }
 #queue { margin-top: 24px; }
 #search { max-width: 230px; }
 .row { padding: 12px 0; border-top: 1px solid var(--line); }
@@ -134,13 +141,15 @@ dialog .actions { justify-content: end; }
   <div id="transfer" hidden>
     <div class="grid">
       <section id="sender">
-        <h1 id="subtitle">Send files</h1>
+        <h1 id="subtitle">Nearby devices</h1>
+        <p class="muted" id="identity"></p>
+        <div id="nearby"></div>
         <div class="line" id="destinations">
           <label for="destination">Send to</label>
           <select id="destination"></select>
           <button id="connect">Add device</button>
         </div>
-        <div id="drop">
+        <div id="drop" hidden>
           <button id="browse">Choose files</button>
           <span>or drop files here</span>
           <input id="picker" type="file" multiple hidden>
@@ -148,10 +157,10 @@ dialog .actions { justify-content: end; }
         <small id="target"></small>
       </section>
       <aside id="pair">
-        <h2>Send from a phone</h2>
+        <h2>Connect a phone</h2>
         <p class="muted">Scan on the same Wi-Fi.</p>
-        <img id="qr" alt="Upload-only QR code">
-        <button id="copy">Copy upload link</button>
+        <img id="qr" alt="ThinkShare pairing QR code">
+        <button id="copy">Copy link</button>
       </aside>
     </div>
   </div>

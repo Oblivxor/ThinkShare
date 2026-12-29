@@ -4,6 +4,9 @@ const key = location.hash.slice(1);
 window.addEventListener("hashchange", () => location.reload());
 const headers = {"X-ThinkShare-Key": key};
 const destinations = [];
+const external = [];
+let nearby = [], selected = "";
+const sessionKey = "thinkshare-session:" + key;
 const transfers = [];
 let device, history = [], files = [], lastInbox, active = null;
 let historyKey, online = false, refreshing = false;
@@ -100,6 +103,15 @@ function renderFiles() {
     const path = encodeURIComponent(file.name);
     const el = row(file.name, size(file.size) + " · " + new Date(file.modified).toLocaleString());
     const actions = node("div", undefined, "actions");
+    if (file.delivery) {
+      const save = node("a", "Save");
+      save.href = "/inbox/" + file.delivery;
+      save.download = file.name;
+      actions.append(save);
+      el.append(actions);
+      $("files").append(el);
+      continue;
+    }
     const save = button("Save", async () => {
       try {
         const response = await fetch("/api/share/" + path, {
@@ -128,28 +140,64 @@ function renderFiles() {
   }
 }
 
+function renderDevices(data) {
+  if (JSON.stringify(nearby) === JSON.stringify(data.devices) && $("nearby").childNodes.length) return;
+  const newlyPaired = data.devices.find(peer => peer.paired && peer.online &&
+    !nearby.some(old => old.id === peer.id && old.paired));
+  nearby = data.devices;
+  $("identity").textContent = "This device · " + data.name;
+  const list = $("nearby");
+  list.replaceChildren();
+  if (!nearby.length) list.append(node("p", "Waiting for another device to join.", "empty"));
+  for (const peer of nearby) {
+    const el = row(peer.name, !peer.online ? "Offline" : peer.paired ? "Paired" : "Available");
+    const action = button(peer.paired ? "Send" : "Pair", async () => {
+      action.disabled = true;
+      try {
+        if (!peer.paired) await request("/api/pair/" + peer.id, "POST");
+        selected = peer.id;
+        await refreshDevices();
+        $("browse").focus();
+      } catch (error) { message(error.message); }
+      finally { action.disabled = !peer.online; }
+    });
+    action.disabled = !peer.online;
+    el.append(action);
+    list.append(el);
+  }
+  if (newlyPaired && (!selected || selected === device.device.id)) selected = newlyPaired.id;
+}
+
+async function refreshDevices() {
+  const response = await request("/api/nearby");
+  renderDevices(await response.json());
+  updateDestinations();
+}
+
 async function refresh() {
   if (refreshing || !device) return;
   refreshing = true;
   try {
-    if (device.owner) {
-      const next = await (await request("/api/files")).json();
-      const ids = new Set(next.map(file => file.name + ":" + file.modified));
-      if (lastInbox) {
-        for (const file of next) {
-          if (!lastInbox.has(file.name + ":" + file.modified)) record(file.name, "In", size(file.size));
+    await refreshDevices();
+    const next = await (await request("/api/files")).json();
+    const ids = new Set(next.map(file => file.delivery || file.name + ":" + file.modified));
+    if (lastInbox) {
+      for (const file of next) {
+        if (!lastInbox.has(file.delivery || file.name + ":" + file.modified)) {
+          record(file.name, "In", size(file.size));
+          if (file.delivery) message("Received " + file.name + " · Open Inbox to save");
         }
       }
-      lastInbox = ids;
-      if (JSON.stringify(files) !== JSON.stringify(next)) {
-        files = next;
-        renderFiles();
-      }
+    }
+    lastInbox = ids;
+    if (JSON.stringify(files) !== JSON.stringify(next)) {
+      files = next;
+      renderFiles();
+    }
+    $("nav").querySelector("[data-page=inbox]").textContent = files.length ? "Inbox (" + files.length + ")" : "Inbox";
+    if (device.owner) {
       const peers = await (await request("/api/devices")).json();
-      const near = peers.map(peer => peer.name + " (" + peer.url + ")").join(", ");
-      $("linkHelp").dataset.nearby = near;
-    } else {
-      await request("/api/status");
+      $("linkHelp").dataset.nearby = peers.map(peer => peer.name + " (" + peer.url + ")").join(", ");
     }
     setOnline(true);
   } catch { setOnline(false); }
@@ -183,17 +231,39 @@ async function copyLink(link) {
 }
 
 function chooseDestination() {
-  const target = destinations[$("destination").value];
-  $("target").textContent = "Maximum 2 GiB per file" + (target.url === location.origin ? "" : " · " + target.url);
+  selected = $("destination").value;
+  const target = destinations.find(item => item.id === selected);
+  $("drop").hidden = !target;
+  $("target").textContent = target ? "Maximum 2 GiB per file" : "Tap Pair next to a device to send files.";
+}
+
+function updateDestinations() {
+  const options = [];
+  if (device.owner) options.push({id: device.device.id, name: "This computer", url: location.origin, key});
+  for (const peer of nearby) {
+    if (peer.online && peer.paired) options.push({...peer, url: location.origin, key: headers["X-ThinkShare-Key"]});
+  }
+  options.push(...external);
+  const select = $("destination");
+  const wanted = options.find(item => item.id === selected);
+  const choice = wanted?.id || (options.length === 1 && !selected ? options[0]?.id : "");
+  const current = Array.from(select.options).map(option => option.value);
+  const next = options.map(item => item.id);
+  if (JSON.stringify(current.slice(1)) !== JSON.stringify(next) || !current.length) {
+    select.replaceChildren(new Option("Choose a device", ""), ...options.map(item => new Option(item.name, item.id)));
+    select.options[0].disabled = true;
+  }
+  destinations.splice(0, destinations.length, ...options);
+  select.value = choice || "";
+  $("destinations").hidden = !options.length;
+  chooseDestination();
 }
 
 function addDestination(target) {
-  const index = destinations.findIndex(item => item.url === target.url);
-  const position = index < 0 ? destinations.length : index;
-  destinations[position] = target;
-  $("destination").replaceChildren(...destinations.map((item, i) => new Option(item.name, i)));
-  $("destination").value = position;
-  chooseDestination();
+  const index = external.findIndex(item => item.url === target.url);
+  external[index < 0 ? external.length : index] = {...target, id: target.url};
+  selected = target.url;
+  updateDestinations();
 }
 
 $("connect").onclick = () => {
@@ -213,7 +283,7 @@ $("applyLink").onclick = async () => {
     if (url.protocol !== "http:" || url.port !== "8767" || url.username || url.password ||
         url.pathname !== "/" || url.search || !/^#[a-f0-9]{32}$/.test(url.hash)) throw new Error();
     if (url.origin === location.origin || url.origin === device.device.url) {
-      $("destination").value = 0;
+      $("destination").value = device.device.id;
       chooseDestination();
     } else {
       addDestination({name: url.hostname, url: url.origin, key: url.hash.slice(1)});
@@ -255,6 +325,7 @@ function sendNext() {
   form.append("files", item.file, item.file.name);
   xhr.open("POST", item.target.url + "/api/upload");
   xhr.setRequestHeader("X-ThinkShare-Key", item.target.key);
+  if (item.target.url === location.origin) xhr.setRequestHeader("X-ThinkShare-To", item.target.id);
   xhr.upload.onprogress = event => {
     item.done = event.lengthComputable ? event.loaded / event.total * item.file.size : event.loaded;
     updateTransfer(item);
@@ -279,13 +350,14 @@ function sendNext() {
 }
 
 function enqueue(list) {
-  if (!online) return;
+  const target = destinations.find(item => item.id === selected);
+  if (!online || !target) return;
   for (const file of list) {
     if (file.size > device.max_file_size) {
       message(file.name + " exceeds the 2 GiB limit.");
       continue;
     }
-    const item = {file, target: destinations[$("destination").value], status: "Waiting", done: 0};
+    const item = {file, target, status: "Waiting", done: 0};
     const el = item.row = row(file.name, "");
     item.title = el.querySelector("strong");
     item.details = el.querySelector("small");
@@ -336,22 +408,41 @@ async function start() {
     if (!key) throw new Error("Open the private dashboard link from the terminal or scan an upload QR code.");
     device = await (await request("/api/status")).json();
     historyKey = "thinkshare:" + device.device.id + (device.owner ? ":owner" : ":guest");
+    if (!device.owner) {
+      let cached;
+      try { cached = sessionStorage.getItem(sessionKey); } catch {}
+      if (cached) {
+        headers["X-ThinkShare-Key"] = cached;
+        const check = await fetch("/api/nearby", {headers});
+        if (!check.ok) cached = null;
+      }
+      if (!cached) {
+        const name = navigator.userAgent.match(/Android|iPhone|iPad|Windows|Mac|Linux/)?.[0] || "Browser";
+        const response = await fetch("/api/join", {
+          method: "POST", headers: {"X-ThinkShare-Key": key, "Content-Type": "application/json"},
+          body: JSON.stringify({name})
+        });
+        if (!response.ok) throw new Error(await response.text());
+        const session = await response.json();
+        headers["X-ThinkShare-Key"] = session.key;
+        try { sessionStorage.setItem(sessionKey, session.key); } catch {}
+      }
+      historyKey = "thinkshare:" + headers["X-ThinkShare-Key"];
+    }
     try {
       const saved = JSON.parse(localStorage.getItem(historyKey));
       if (Array.isArray(saved)) history = saved;
     } catch { /* Storage can be disabled in private browsing. */ }
     saveHistory();
-    addDestination({name: device.device.name, url: location.origin, key});
-    $("subtitle").textContent = device.owner ? "Send files" : "Send files to " + device.device.name;
-    $("nav").hidden = !device.owner;
+    $("nav").hidden = false;
     $("pair").hidden = !device.owner;
-    $("destinations").hidden = !device.owner;
+    $("connect").hidden = !device.owner;
     document.body.classList.toggle("guest", !device.owner);
+    $("folder").textContent = device.owner ? device.receive_dir : "Save files to this device before the session ends.";
+    renderFiles();
     page("transfer");
     setOnline(true);
     if (device.owner) {
-      $("folder").textContent = device.receive_dir;
-      renderFiles();
       $("copy").onclick = async () => {
         if (!await copyLink(device.pairing_url)) showLink("Upload link", "Open this link on a device on the same Wi-Fi.", device.pairing_url);
       };
@@ -360,7 +451,7 @@ async function start() {
       } catch { $("qr").hidden = true; message("QR unavailable. Copy the upload link instead."); }
     }
     refresh();
-    setInterval(refresh, 5000);
+    setInterval(refresh, 2000);
   } catch (error) {
     setOnline(false);
     $("problem").textContent = error.message;

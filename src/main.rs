@@ -1,3 +1,5 @@
+mod sessions;
+
 use axum::{
     Json, Router,
     body::Body,
@@ -37,6 +39,7 @@ const INTERRUPTED: Error = (StatusCode::BAD_REQUEST, "Upload interrupted.");
 const TOO_LARGE: Error = (StatusCode::PAYLOAD_TOO_LARGE, "File exceeds 2 GiB.");
 
 struct AppState {
+    sessions: sessions::Sessions,
     owner: String,
     guest: String,
     device: Device,
@@ -59,8 +62,10 @@ struct Beacon {
     device: Device,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct FileInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivery: Option<String>,
     name: String,
     size: u64,
     modified: u64,
@@ -163,7 +168,8 @@ async fn files(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, Error> {
     if !state.is_owner(addr, &headers) {
-        return Err(DENIED);
+        let id = state.sessions.identify(&state, addr, &headers).await?;
+        return Ok(Json(state.sessions.inbox(&id).await?));
     }
     let mut entries = fs::read_dir(&state.receive_dir)
         .await
@@ -189,6 +195,7 @@ async fn files(
                 .unwrap_or_default()
                 .as_millis() as u64;
             items.push(FileInfo {
+                delivery: None,
                 name,
                 size: meta.len(),
                 modified,
@@ -213,9 +220,30 @@ async fn upload(
     headers: HeaderMap,
     mut form: Multipart,
 ) -> Result<impl IntoResponse, Error> {
-    if !state.authorized(addr, &headers) {
-        return Err(DENIED);
-    }
+    // A pasted upload link can only send to the host. Browser sessions require pairing.
+    let target = if headers
+        .get("x-thinkshare-key")
+        .is_some_and(|v| v == &state.guest)
+    {
+        if headers.contains_key("x-thinkshare-to") {
+            return Err(DENIED);
+        }
+        None
+    } else {
+        let sender = state.sessions.identify(&state, addr, &headers).await?;
+        let target = headers
+            .get("x-thinkshare-to")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(&state.device.id);
+        if target != sender {
+            state.sessions.check_target(&sender, target).await?;
+        }
+        if target == state.device.id {
+            None
+        } else {
+            Some(target.to_owned())
+        }
+    };
     let mut saved = Vec::new();
     while let Some(mut field) = form.next_field().await.map_err(|_| INTERRUPTED)? {
         let name = field
@@ -236,6 +264,14 @@ async fn upload(
         }
         file.flush().await.map_err(|_| IO_ERROR)?;
         drop(file);
+        if let Some(target) = &target {
+            state
+                .sessions
+                .deliver(target, &partial.0, &name, size)
+                .await?;
+            saved.push(serde_json::json!({"name": name, "size": size}));
+            continue;
+        }
         // A hard link publishes the complete file without overwriting a concurrent upload.
         let mut number = 0;
         loop {
@@ -272,9 +308,11 @@ async fn file_path(state: &AppState, name: &str) -> Result<PathBuf, Error> {
 }
 
 async fn send_file(state: &AppState, name: &str) -> Result<Response, Error> {
-    let file = fs::File::open(file_path(state, name).await?)
-        .await
-        .map_err(|_| MISSING)?;
+    send_path(file_path(state, name).await?, name).await
+}
+
+async fn send_path(path: PathBuf, name: &str) -> Result<Response, Error> {
+    let file = fs::File::open(path).await.map_err(|_| MISSING)?;
     let size = file.metadata().await.map_err(|_| IO_ERROR)?.len();
     let disposition = format!(
         "attachment; filename*=UTF-8''{}",
@@ -436,6 +474,10 @@ fn router(state: Arc<AppState>) -> Router {
             }),
         )
         .route("/api/status", get(status))
+        .route("/api/join", post(sessions::join))
+        .route("/api/nearby", get(sessions::nearby))
+        .route("/api/pair/{id}", post(sessions::pair))
+        .route("/inbox/{id}", get(sessions::download))
         .route("/api/devices", get(devices))
         .route("/api/files", get(files))
         .route("/api/upload", post(upload).layer(upload_cors))
@@ -475,17 +517,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .unwrap_or(Ipv4Addr::LOCALHOST)
     };
+    let owner = key();
+    let device = Device {
+        name: hostname(),
+        id: Uuid::new_v4().to_string(),
+        url: format!("http://{ip}:{PORT}"),
+    };
     let state = Arc::new(AppState {
-        owner: key(),
+        sessions: sessions::Sessions::new(&receive_dir, &owner, &device.id, &device.name),
+        owner,
         guest: key(),
         receive_dir,
         peers: RwLock::default(),
         shares: RwLock::default(),
-        device: Device {
-            name: hostname(),
-            id: Uuid::new_v4().to_string(),
-            url: format!("http://{ip}:{PORT}"),
-        },
+        device,
     });
     let dashboard = format!("http://127.0.0.1:{PORT}/#{}", state.owner);
     println!(
@@ -493,26 +538,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.pairing_url(),
         state.receive_dir.display()
     );
-    if !local {
+    let cleanup_state = state.clone();
+    let cleanup = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            cleanup_state.sessions.cleanup(&cleanup_state.owner).await;
+        }
+    });
+    let discovery = if !local {
         let peer_state = state.clone();
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             if let Err(e) = discover(peer_state).await {
                 eprintln!("Discovery unavailable: {e}");
             }
-        });
-    }
+        }))
+    } else {
+        None
+    };
     if !args.iter().any(|s| s == "--no-browser") {
         if let Err(e) = open::that(&dashboard) {
             eprintln!("Open the dashboard manually: {e}");
         }
     }
-    axum::serve(
+    let result = axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
     })
-    .await?;
+    .await;
+    if let Some(task) = discovery {
+        task.abort();
+        let _ = task.await;
+    }
+    cleanup.abort();
+    let _ = cleanup.await;
+    result?;
     Ok(())
 }
